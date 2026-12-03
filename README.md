@@ -20,6 +20,7 @@ sources are added through configuration rather than code.
 | **Reminders and notes** | "Remind me Thursday at 7 pm to pump the tyres." Lasting facts you mention ("away 10–14 Dec") are remembered for later conversations. |
 | **Calendar changes** (opt-in) | With write tools enabled, it can move or add workouts after you confirm. |
 | **Shared journal** (optional) | A Google Sheet that also connects your claude.ai conversations, so decisions made in either place are known in both. |
+| **Loud failures** | If a connector loses its sign-in or a key is rejected, jobs stop rather than run without data, and you get a message saying exactly what to fix and where. `coach-agent --check` tests everything from the server. |
 | **Commands** | `/brief /plan /reminders /notes /jobs /new /cost /help`, and `/whoami` for setup |
 
 ## How it works

@@ -43,6 +43,19 @@ class Journal:
         self._client = client
         self._lock = asyncio.Lock()
         self._cache: tuple[float, str] | None = None
+        self.health = None   # coach.health.HealthMonitor, set by the runtime
+
+    async def _failed(self, action: str, exc: Exception) -> None:
+        if self.health is None:
+            log.warning("Journal %s failed: %s", action, type(exc).__name__)
+            return
+        from .health import classify_exception
+        await self.health.report(classify_exception(exc, self.health.fixes, f"google journal {action}"),
+                                 "journal")
+
+    async def _succeeded(self) -> None:
+        if self.health is not None:
+            await self.health.resolve("google:")
 
     # --- auth ------------------------------------------------------------
     def _credentials(self):
@@ -90,10 +103,11 @@ class Journal:
         """Append without ever breaking the caller; failures are logged."""
         try:
             await self.append(*args, **kw)
-            return True
-        except Exception:  # noqa: BLE001
-            log.exception("Journal append failed")
+        except Exception as e:  # noqa: BLE001 - the journal must never break a reply
+            await self._failed("append", e)
             return False
+        await self._succeeded()
+        return True
 
     # --- reads -----------------------------------------------------------
     async def recent_rows(self) -> list[list[str]]:
@@ -111,9 +125,10 @@ class Journal:
             return self._cache[1]
         try:
             rows = await self.recent_rows()
-        except Exception:  # noqa: BLE001
-            log.exception("Journal read failed; continuing without it")
+        except Exception as e:  # noqa: BLE001
+            await self._failed("read", e)
             return ""
+        await self._succeeded()
         lines = []
         for when, channel, topic, summary, decisions, followups in rows:
             line = f"- {when} [{channel}] {topic}: {summary}"

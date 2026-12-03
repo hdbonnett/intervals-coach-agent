@@ -68,6 +68,21 @@ class JobConfig:
     max_retries: int = 0
     # If set, each delivered reply is also appended to the shared journal under this topic.
     journal_topic: str | None = None
+    # MCP servers this job must get data from (at least one successful tool call each);
+    # otherwise an "incomplete" notice is sent instead of the reply.
+    require_data_from: list[str] = field(default_factory=list)
+    # A run shorter than this is treated as incomplete (0 = no check).
+    min_seconds: float = 0
+
+
+@dataclass
+class HealthConfig:
+    alert_chat_id: int                     # where alerts go (default: telegram.default_chat_id)
+    repeat_hours: float = 12               # at most one alert per problem in this window
+    transient_alert_minutes: float = 30    # network blips alert only if they persist this long
+    required_mcp_servers: list[str] = field(default_factory=list)  # default: every configured server
+    preflight_timeout_seconds: float = 30  # how long to wait for MCP servers to leave "pending"
+    preflight_cache_seconds: float = 300   # chat messages reuse a passing check for this long
 
 
 # Intervals.icu Connector tools whose successful calls are logged to the journal.
@@ -116,6 +131,7 @@ class Config:
     workdir: Path
     jobs: list[JobConfig] = field(default_factory=list)
     journal: JournalConfig | None = None
+    health: HealthConfig | None = None
 
     def resolve(self, p: str | Path) -> Path:
         """Instance file if present, else the packaged default (which may not exist either)."""
@@ -167,6 +183,17 @@ def load_config(path: str | Path | None = None) -> Config:
             log_tools=list(jr.get("log_tools", DEFAULT_JOURNAL_LOG_TOOLS)),
         )
 
+    hr = raw.get("health") or {}
+    mcp_servers = raw.get("mcp_servers") or {}
+    health = HealthConfig(
+        alert_chat_id=int(hr.get("alert_chat_id") or tg.get("default_chat_id", allowed[0])),
+        repeat_hours=float(hr.get("repeat_hours", 12)),
+        transient_alert_minutes=float(hr.get("transient_alert_minutes", 30)),
+        required_mcp_servers=list(hr.get("required_mcp_servers", list(mcp_servers))),
+        preflight_timeout_seconds=float(hr.get("preflight_timeout_seconds", 30)),
+        preflight_cache_seconds=float(hr.get("preflight_cache_seconds", 300)),
+    )
+
     data_dir = Path(raw.get("data_dir", "data"))
     data_dir = data_dir if data_dir.is_absolute() else base / data_dir
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -197,4 +224,5 @@ def load_config(path: str | Path | None = None) -> Config:
         workdir=data_dir / "work",
         jobs=jobs,
         journal=journal,
+        health=health,
     )

@@ -71,6 +71,16 @@ journal:
   context_days: 14                              # recent entries loaded into every conversation
   context_max_rows: 40
 
+# Health checks and owner alerts. Every job (and, cached, every chat message) first checks that the
+# required MCP servers are connected; if one is not, the job is aborted and you get fix steps.
+health:
+  # alert_chat_id: 0                 # default: telegram.default_chat_id
+  repeat_hours: 12                   # at most one alert per problem in this window
+  transient_alert_minutes: 30        # Bad Gateway / timeouts alert only if they persist this long
+  # required_mcp_servers: [intervals] # default: every server under mcp_servers
+  preflight_timeout_seconds: 30
+  preflight_cache_seconds: 300       # chat messages reuse a passing check for this long
+
 jobs:
   morning_briefing:
     cron: "40 6 * * *"               # 06:40 daily, in `timezone`
@@ -80,13 +90,16 @@ jobs:
     retry_minutes: 45                # ...45 min later...
     max_retries: 2                   # ...up to twice, then report what's there
     journal_topic: Morning brief     # delivered briefs are also logged to the journal
+    require_data_from: [intervals]   # no Intervals data -> "incomplete" notice instead of a brief
 
   upcoming_scan:
     cron: "0 18 * * *"               # 18:00 daily: create reminders for tests/races
     prompt_file: prompts/upcoming_scan.md
     silent_token: NOTHING_TO_REPORT
+    require_data_from: [intervals]
 
   weekly_review:
     enabled: false                   # example of adding a job: flip to true
     cron: "0 19 * * 0"               # Sunday 19:00
     prompt_file: prompts/weekly_review.md
+    require_data_from: [intervals]
