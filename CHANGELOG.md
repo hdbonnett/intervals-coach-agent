@@ -4,6 +4,19 @@ All notable changes to this project are recorded here. The project uses
 [semantic versioning](https://semver.org/); while it is 0.x, minor versions may change
 configuration.
 
+## [0.4.1] - 2026-12-03
+
+### Fixed
+- `install.sh` stopped after "Journal key present" with `coach-as: command not found` when root's
+  `PATH` lacked `/usr/local/bin` (common on Rocky/RHEL), leaving the service stopped. The
+  installer now calls the helper by its full path.
+- The venv could be built on a per-user interpreter (for example a uv-managed Python in
+  `/root/.local/bin`), which the service user cannot reach ("bad interpreter: Permission denied").
+  The installer now prefers the system Python in `/usr/bin`, resolves symlinks, skips interpreters
+  the service user can't reach, and checks before building that `coach` can run it.
+- The installer sets `umask 022` and normalises package permissions, so a hardened root umask
+  can't make the package unreadable, and its final checks confirm the service user can run it.
+
 ## [0.4.0] - 2026-12-03
 
 Failures are now loud and specific. Prompted by an incident in which the Intervals.icu connector

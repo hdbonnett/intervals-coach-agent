@@ -16,12 +16,17 @@
 # Supported package managers for the Python prerequisite: dnf/yum, apt, zypper, pacman.
 # On anything else, install Python 3.11+ with the venv module yourself, then run this script.
 set -euo pipefail
+# A hardened root umask (e.g. 077) would make the package unreadable to the service user.
+umask 022
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPT=/opt/coach-agent
 ETC=/etc/coach-agent
 STATE=/var/lib/coach-agent
 SERVICE_USER=coach
+# Always call the helper by its full path: root shells on RHEL-family systems often lack
+# /usr/local/bin in PATH.
+COACH_AS=/usr/local/bin/coach-as
 CHAT_ID=""
 KEY=""
 INSTANCE=""
@@ -58,12 +63,25 @@ for f in "$T_CONFIG" "$T_PROFILE" "$T_ENV"; do [[ -f "$f" ]] || { echo "Missing 
 
 # ------------------------------------------------------------------ 1. Python
 say "1. Python 3.11+ with venv"
-have_python() {  # prints the first interpreter that is 3.11+ and can create a venv
-  local c
-  for c in python3.13 python3.12 python3.11 python3; do
-    command -v "$c" >/dev/null || continue
-    "$c" -c 'import sys, ensurepip, venv; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
-      && { echo "$c"; return 0; }
+world_reachable() {  # true if every directory on the way to $1, and $1 itself, is world-executable
+  local p="$1"
+  [[ "$(stat -c %A "$p")" == *x ]] || return 1
+  while p=$(dirname "$p"); [[ "$p" != / ]]; do
+    [[ "$(stat -c %A "$p")" == *x ]] || return 1
+  done
+}
+have_python() {  # prints the real path of the first suitable interpreter
+  # System interpreters first: a per-user install (uv, pyenv, ~/.local) on root's PATH would put
+  # the venv's interpreter under /root, which the service user cannot reach.
+  local c real
+  for c in /usr/bin/python3.13 /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3 \
+           "$(command -v python3.13)" "$(command -v python3.12)" "$(command -v python3.11)" \
+           "$(command -v python3)"; do
+    [[ -n "$c" && -x "$c" ]] || continue
+    real=$(readlink -f "$c")
+    world_reachable "$real" || continue
+    "$real" -c 'import sys, ensurepip, venv; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
+      && { echo "$real"; return 0; }
   done
   return 1
 }
@@ -116,16 +134,23 @@ mkdir -p "$OPT/src"
 tar -C "$HERE" --exclude=.git --exclude='*.egg-info' --exclude=__pycache__ --exclude=.pytest_cache \
     --exclude=./data --exclude=./venv --exclude=./.venv -cf - . | tar -C "$OPT/src" -xf -
 chown -R root:root "$OPT/src"
+if ! runuser -u "$SERVICE_USER" -- "$PY" -c 'import sys' 2>/dev/null; then
+  echo "The $SERVICE_USER user cannot run $PY. Install a system Python 3.11+ (see docs/INSTALL.md)." >&2
+  exit 1
+fi
 "$PY" -m venv "$OPT/venv"
 "$OPT/venv/bin/pip" install --quiet --upgrade pip
 "$OPT/venv/bin/pip" install --quiet "$OPT/src"
 VPY="$OPT/venv/bin/python"
-SDK=$("$VPY" -c 'import claude_agent_sdk as s, os; print(os.path.dirname(s.__file__))')
+SDK=$("$VPY" -I -c 'import claude_agent_sdk as s, os; print(os.path.dirname(s.__file__))')
 ln -sf "$SDK/_bundled/claude" "$OPT/venv/bin/claude"
-ok "Package $("$VPY" -c 'from importlib.metadata import version; print(version("intervals-coach-agent"))') installed"
+# The checkout may have been cloned under a restrictive umask: make the package world-readable
+# (it holds no secrets; those live in /etc/coach-agent).
+chmod -R u=rwX,go=rX "$OPT/src" "$OPT/venv"
+ok "Package $("$VPY" -I -c 'from importlib.metadata import version; print(version("intervals-coach-agent"))') installed"
 ok "Claude CLI $("$OPT/venv/bin/claude" --version 2>/dev/null | head -1)"
-install -m 755 "$OPT/src/deploy/coach-as" /usr/local/bin/coach-as
-ok "/usr/local/bin/coach-as"
+install -m 755 "$OPT/src/deploy/coach-as" "$COACH_AS"
+ok "$COACH_AS"
 
 # ------------------------------------------------------------------ 4. Instance (never overwritten)
 say "4. Instance configuration in $ETC"
@@ -164,7 +189,7 @@ if command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; then
   systemctl enable coach-agent >/dev/null 2>&1
   ok "Service installed and enabled"
 else
-  warn "systemd is not running here: start the agent with  coach-as coach-agent  (see docs/INSTALL.md)"
+  warn "systemd is not running here: start the agent with  /usr/local/bin/coach-as coach-agent  (see docs/INSTALL.md)"
 fi
 
 # ------------------------------------------------------------------ 6. Checks
@@ -172,7 +197,7 @@ say "6. Checks"
 if grep -qE '^ANTHROPIC_API_KEY=(sk-ant-\.\.\.)?$' "$ETC/.env"; then warn "Set ANTHROPIC_API_KEY in $ETC/.env"; else ok "Anthropic API key set"; fi
 if grep -qE '^TELEGRAM_BOT_TOKEN=(123456:ABC\.\.\.)?$' "$ETC/.env"; then warn "Set TELEGRAM_BOT_TOKEN in $ETC/.env"; else ok "Telegram bot token set"; fi
 if grep -qE '^  allowed_chat_ids: \[(0|123456789)\]' "$ETC/config.yaml"; then
-  warn "Chat id not set: run  coach-as coach-agent , send /whoami to the bot, Ctrl-C, then re-run with --chat-id N"
+  warn "Chat id not set: run  /usr/local/bin/coach-as coach-agent , send /whoami to the bot, Ctrl-C, then re-run with --chat-id N"
 else
   ok "Chat id set"
 fi
@@ -182,15 +207,20 @@ elif awk '/^journal:/{j=1;next} /^[^ #]/{j=0} j&&/^  enabled: *true/{f=1} END{ex
   if [[ -f "$ETC/google-service-account.json" ]]; then ok "Journal key present"
   else warn "Journal enabled but $ETC/google-service-account.json is missing: re-run with --key FILE, or set journal.enabled: false"; fi
 fi
+if "$COACH_AS" python -c 'import coach, claude_agent_sdk' 2>/dev/null; then
+  ok "The $SERVICE_USER user can run the package"
+else
+  warn "The $SERVICE_USER user cannot run $OPT/venv: check  namei -l $OPT/venv/bin/python  and  ausearch -m AVC -ts recent"
+fi
 # The Intervals sign-in lives in $STATE, so it survives a package rebuild.
-if ! timeout 60 coach-as claude mcp list 2>/dev/null | grep -q '^intervals:'; then
-  coach-as claude mcp add --scope user --transport http intervals https://mcp.intervals.icu/mcp >/dev/null
+if ! timeout 60 "$COACH_AS" claude mcp list 2>/dev/null | grep -q '^intervals:'; then
+  "$COACH_AS" claude mcp add --scope user --transport http intervals https://mcp.intervals.icu/mcp >/dev/null
   ok "Registered the Intervals.icu Connector"
 fi
-if timeout 60 coach-as claude mcp list 2>/dev/null | grep '^intervals:' | grep -q Connected; then
+if timeout 60 "$COACH_AS" claude mcp list 2>/dev/null | grep '^intervals:' | grep -q Connected; then
   ok "Intervals.icu Connector signed in"
 else
-  warn "Intervals.icu not signed in: run  coach-as claude mcp login --no-browser intervals"
+  warn "Intervals.icu not signed in: run  /usr/local/bin/coach-as claude mcp login --no-browser intervals"
 fi
 
 # ------------------------------------------------------------------ 7. Start

@@ -247,3 +247,21 @@ def test_agent_logs_successful_intervals_writes(cfg, tmp_path, monkeypatch):
     posts = [c for c in calls if c.method == "POST"]
     assert [w[0] for w in reply.writes] == ["update_planned_workout"] and len(posts) == 1
     assert b"Intervals: update_planned_workout" in posts[0].content and b"llm_model" not in posts[0].content
+
+
+def test_installer_calls_coach_as_by_full_path():
+    """Root shells on Rocky/RHEL often lack /usr/local/bin in PATH; a bare `coach-as` call
+    aborted install.sh after stopping the service (fixed in 0.4.1)."""
+    import re
+    bare = [line for line in (ROOT / "install.sh").read_text().splitlines()
+            if re.search(r'(^|[;&|(]|\btimeout \d+ |\bif !? *)\s*coach-as\b', line.split("#")[0])]
+    assert not bare, bare
+
+
+def test_installer_prefers_system_python_and_resolves_symlinks():
+    """A uv/pyenv Python under /root on root's PATH broke the service user's venv (fixed in 0.4.1)."""
+    text = (ROOT / "install.sh").read_text()
+    body = text[text.index("have_python() {"):text.index("install_python() {")]
+    assert body.index("/usr/bin/python3.12") < body.index("command -v python3.12")
+    assert 'readlink -f' in body and "world_reachable" in body
+    assert 'runuser -u "$SERVICE_USER" -- "$PY"' in text and "umask 022" in text
