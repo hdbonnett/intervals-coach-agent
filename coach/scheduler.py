@@ -9,7 +9,8 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
 from .config import JobConfig
-from .telegram_io import send_text, typing
+from .health import AgentFailure, classify_exception
+from .telegram_io import send_plain, send_text, typing
 
 log = logging.getLogger(__name__)
 
@@ -75,16 +76,40 @@ class Scheduler:
             attempt = job.max_retries
         bot = self.rt.app.bot
         agent = self.rt.agent
+        health = self.rt.health
         log.info("Running job %s (attempt %d)", name, attempt)
 
         async with agent.lock_for(chat_id), typing(bot, chat_id) if manual else _null():
-            try:
-                reply = await agent.ask(self._render_prompt(job, attempt), chat_id=chat_id,
-                                        model=job.model, continue_session=False, kind=name)
-            except Exception as e:  # noqa: BLE001
-                log.exception("Job %s failed", name)
-                await bot.send_message(chat_id, f"⚠️ {name} failed: {type(e).__name__}: {e}")
-                return
+            problem = await health.preflight(name) if health else None
+            if problem is None:
+                try:
+                    reply = await agent.ask(self._render_prompt(job, attempt), chat_id=chat_id,
+                                            model=job.model, continue_session=False, kind=name)
+                except Exception as e:  # noqa: BLE001
+                    problem = classify_exception(e, health.fixes if health else agent.fixes, f"job {name}")
+                    if not isinstance(e, AgentFailure) and not problem.transient:
+                        log.exception("Job %s failed", name)
+                    if health:
+                        await health.report(problem, name)
+        if problem is not None:
+            log.error("Job %s ABORTED: %s", name, problem.title)
+            self.rt.store.log_run(name, "aborted", detail=problem.key)
+            if manual and not (health and health.already_told(problem, chat_id)):
+                await send_plain(bot, chat_id, problem.message())
+            return
+        if health:
+            await health.resolve("anthropic:")
+            await health.resolve("unexpected:")
+
+        missing = [s for s in job.require_data_from if not reply.tool_calls.get(s)]
+        too_fast = bool(job.min_seconds) and reply.duration_s < job.min_seconds
+        if missing or too_fast:
+            log.error("Job %s INCOMPLETE: missing data from %s, %.1f s, tool calls %s",
+                      name, missing or "-", reply.duration_s, reply.tool_calls)
+            self.rt.store.log_run(name, "incomplete", detail=",".join(missing) or "too fast")
+            await send_plain(bot, chat_id, (health.fixes if health else agent.fixes)
+                             .incomplete(name, missing, reply.duration_s))
+            return
 
         text = reply.text.strip()
         if job.retry_token and text.startswith(job.retry_token) and attempt < job.max_retries:
@@ -101,10 +126,13 @@ class Scheduler:
         if reply.session_id:
             self.rt.store.set_session(chat_id, reply.session_id)
         await send_text(bot, chat_id, text)
+        log.info("Job %s completed (%.1f s, tool calls %s)", name, reply.duration_s, reply.tool_calls)
         if job.journal_topic and self.rt.agent.journal and not reply.is_error:
             await self.rt.agent.journal.safe_append(job.journal_topic, text)
 
     async def _dispatch_reminders(self) -> None:
+        if self.rt.health:
+            await self.rt.health.tick()
         for r in self.rt.store.due_reminders():
             try:
                 await send_text(self.rt.app.bot, r.chat_id, f"⏰ {r.text}")

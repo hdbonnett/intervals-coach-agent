@@ -19,6 +19,8 @@ StateDirectoryMode=0750
 # Run via the venv's python (a symlink to the system interpreter) so SELinux sees a bin_t entrypoint.
 ExecStart=/opt/coach-agent/venv/bin/python -m coach.main
 Restart=on-failure
+# Exit 78 means a configuration problem (e.g. a rejected Telegram token): do not restart-loop.
+RestartPreventExitStatus=78
 RestartSec=10
 
 # Hardening: outbound HTTPS only, nothing writable except the state directory.

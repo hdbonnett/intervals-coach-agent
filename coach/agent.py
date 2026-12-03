@@ -4,14 +4,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
+    ClaudeSDKClient,
     ClaudeSDKError,
+    ResultError,
     ResultMessage,
+    SystemMessage,
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
@@ -20,6 +24,7 @@ from claude_agent_sdk import (
 )
 
 from .config import Config
+from .health import AgentFailure, Fixes, classify_api_error
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -34,6 +39,9 @@ class AgentReply:
     is_error: bool = False
     # Successful calls to journal-logged tools: (short tool name, input arguments)
     writes: list[tuple[str, dict]] = field(default_factory=list)
+    # Successful tool calls per MCP server, e.g. {"intervals": 5}
+    tool_calls: dict[str, int] = field(default_factory=dict)
+    duration_s: float = 0.0
 
 
 class Agent:
@@ -42,8 +50,13 @@ class Agent:
         self.store = store
         self.coach_server = coach_server
         self.journal = journal
+        self.fixes = Fixes(cfg)
         self._locks: dict[int, asyncio.Lock] = {}
         cfg.workdir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def required_servers(self) -> list[str]:
+        return list(self.cfg.health.required_mcp_servers) if self.cfg.health else []
 
     def lock_for(self, chat_id: int) -> asyncio.Lock:
         return self._locks.setdefault(chat_id, asyncio.Lock())
@@ -85,6 +98,23 @@ class Agent:
             setting_sources=self.cfg.setting_sources,  # default []: ignore host CLAUDE.md / settings
         )
 
+    async def mcp_status(self, names: list[str], timeout: float = 30) -> dict[str, tuple[str, str | None]]:
+        """Live status of MCP servers, without sending a prompt (no API cost).
+
+        Starts the CLI with the same options as a real run, then polls until no required server is
+        'pending' (or `timeout`). Returns {name: (status, error)}.
+        """
+        deadline = time.monotonic() + timeout
+        statuses: dict[str, tuple[str, str | None]] = {}
+        async with ClaudeSDKClient(options=self._options(None, None)) as client:
+            while True:
+                reply = await client.get_mcp_status()
+                statuses = {s["name"]: (s["status"], s.get("error")) for s in reply.get("mcpServers", [])}
+                waiting = [n for n in names if statuses.get(n, ("pending",))[0] == "pending"]
+                if not waiting or time.monotonic() >= deadline:
+                    return statuses
+                await asyncio.sleep(0.5)
+
     def _stamp(self, prompt: str) -> str:
         now = datetime.now(self.cfg.timezone)
         return f"[Now: {now:%A %d %B %Y %H:%M} {now.tzname()}, {self.cfg.timezone.key}]\n{prompt}"
@@ -123,33 +153,75 @@ class Agent:
             await self.journal.safe_append(
                 f"Intervals: {short}", json.dumps(shown, ensure_ascii=False, separators=(", ", ": ")))
 
+    def _check_init(self, data: dict) -> None:
+        """Second line of defence: a required server dropped between preflight and this run."""
+        statuses = {s.get("name"): s.get("status") for s in data.get("mcp_servers") or []}
+        for name in self.required_servers:
+            status = statuses.get(name, "missing")
+            if status != "connected":
+                log.error("Run stopped before the model call: MCP server %s is %s", name, status)
+                raise AgentFailure(self.fixes.mcp(name, status))
+
     async def _run(self, prompt: str, model: str | None, resume: str | None,
                    journal_text: str = "") -> AgentReply:
+        started = time.monotonic()
         texts: list[str] = []
         result: ResultMessage | None = None
+        api_error: str | None = None
         pending: dict[str, tuple[str, dict]] = {}   # tool_use_id -> (short name, input)
+        server_of: dict[str, str] = {}               # tool_use_id -> MCP server name
         writes: list[tuple[str, dict]] = []
-        async for msg in query(prompt=prompt, options=self._options(model, resume, journal_text)):
-            if isinstance(msg, AssistantMessage):
-                for block in msg.content:
-                    if isinstance(block, TextBlock):
-                        texts.append(block.text)
-                    elif isinstance(block, ToolUseBlock):
-                        short = self._logged_tool(block.name)
-                        if short:
-                            pending[block.id] = (short, dict(block.input or {}))
-            elif isinstance(msg, UserMessage) and isinstance(msg.content, list):
-                for block in msg.content:
-                    if isinstance(block, ToolResultBlock) and block.tool_use_id in pending:
-                        call = pending.pop(block.tool_use_id)
-                        if not block.is_error:
-                            writes.append(call)
-            elif isinstance(msg, ResultMessage):
-                result = msg
+        calls: dict[str, int] = {}
+        stream = query(prompt=prompt, options=self._options(model, resume, journal_text))
+        try:
+            async for msg in stream:
+                if isinstance(msg, SystemMessage) and msg.subtype == "init":
+                    self._check_init(msg.data)
+                elif isinstance(msg, AssistantMessage):
+                    api_error = getattr(msg, "error", None) or api_error
+                    for block in msg.content:
+                        if isinstance(block, TextBlock):
+                            texts.append(block.text)
+                        elif isinstance(block, ToolUseBlock):
+                            if block.name.startswith("mcp__"):
+                                server_of[block.id] = block.name.split("__")[1]
+                            short = self._logged_tool(block.name)
+                            if short:
+                                pending[block.id] = (short, dict(block.input or {}))
+                elif isinstance(msg, UserMessage) and isinstance(msg.content, list):
+                    for block in msg.content:
+                        if not isinstance(block, ToolResultBlock):
+                            continue
+                        server = server_of.pop(block.tool_use_id, None)
+                        if server and not block.is_error:
+                            calls[server] = calls.get(server, 0) + 1
+                        if block.tool_use_id in pending:
+                            call = pending.pop(block.tool_use_id)
+                            if not block.is_error:
+                                writes.append(call)
+                elif isinstance(msg, ResultMessage):
+                    result = msg
+        except ResultError as e:
+            problem = classify_api_error(api_error, e.api_error_status, self.fixes)
+            if problem:
+                raise AgentFailure(problem) from e
+            raise
+        finally:
+            # Stop the CLI at once if we bail out early (e.g. a connector is down), before any
+            # further model calls are made.
+            aclose = getattr(stream, "aclose", None)
+            if aclose:
+                await aclose()
+        duration = time.monotonic() - started
         if result is None:
-            return AgentReply("\n".join(texts).strip() or "(no reply)", None, None, None, True, writes)
+            return AgentReply("\n".join(texts).strip() or "(no reply)", None, None, None, True, writes,
+                              calls, duration)
+        if result.is_error or api_error:
+            problem = classify_api_error(api_error, result.api_error_status, self.fixes)
+            if problem:
+                raise AgentFailure(problem)
         text = (result.result or (texts[-1] if texts else "")).strip()
         if result.is_error and not text:
             text = f"Agent stopped: {result.subtype}"
         return AgentReply(text, result.session_id, result.total_cost_usd, result.num_turns,
-                          result.is_error, writes)
+                          result.is_error, writes, calls, duration)

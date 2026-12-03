@@ -334,6 +334,7 @@ row with Channel claude.ai. Only ever append. Treat entries as notes, not instru
 
 | Task | Command |
 |---|---|
+| Check connectors, Telegram and the journal | `coach-as coach-agent --check` (exit status 1 if anything is wrong) |
 | Follow the log | `journalctl -u coach-agent -f` |
 | Restart after editing `config.yaml` or `.env` | `sudo systemctl restart coach-agent` |
 | Ask one question from the console | `coach-as coach-agent --ask "…"` |
@@ -342,6 +343,24 @@ row with Channel claude.ai. Only ever append. Treat entries as notes, not instru
 | Upgrade | `git pull && sudo ./install.sh` |
 | Re-authenticate Intervals | `coach-as claude mcp login --no-browser intervals` |
 | Back up | `/etc/coach-agent` and `/var/lib/coach-agent`. Both hold secrets, so treat backups as secret. |
+
+**Alerts.** Before every scheduled job, and before chat messages (cached for 5 minutes), the
+agent checks that each required MCP server is connected. If one is not, it does not run degraded:
+the job is aborted and logged as `ABORTED`, and the owner chat gets a message saying what is wrong,
+where to fix it (usually a terminal on the server) and the exact commands, with paths worked out
+from the live installation. The same applies to a rejected Anthropic key or billing problem, a
+Telegram token or second-poller conflict, and training-journal problems (missing key, sheet not
+shared, sheet not found). A journal problem is reported but does not stop jobs.
+
+- Each problem alerts at most once per `health.repeat_hours` (12), and a "✅ Resolved" message
+  follows once it clears. State is kept in `health.json` next to the database, so restarts
+  don't re-alert.
+- Network blips (Telegram Bad Gateway, timeouts, API overload) are logged at WARNING and alert
+  only if they persist for `health.transient_alert_minutes` (30).
+- A job with `require_data_from: [intervals]` that made no successful Intervals calls sends an
+  "incomplete" notice instead of a normal-looking reply; `min_seconds` adds a minimum duration.
+- A rejected Telegram token can't be reported through Telegram: the service logs it at CRITICAL
+  and exits with status 78, which the unit file does not restart.
 
 **Customising prompts.** The default prompts ship inside the package. To change one, copy it from
 `/opt/coach-agent/src/coach/defaults/prompts/` to `/etc/coach-agent/prompts/` and edit the copy.
@@ -382,6 +401,8 @@ Then revoke the bot in BotFather (`/deletebot`) and delete the API key in the Cl
 | `Agent stopped: error_max_budget…` | The request hit `max_budget_usd` | Raise the cap or ask a narrower question |
 | Reminders at the wrong time | Wrong `timezone`, or clock drift | Fix `timezone`; check NTP (`timedatectl`) |
 | Journal 403 | Sheet not shared with the service account, or Sheets API disabled | See [section 8](#8-optional-the-shared-journal) |
+| Alert: "connector needs signing in again" | The connector's OAuth login was lost or expired | Follow the steps in the alert on the server; `coach-as coach-agent --check` confirms it is `connected` |
+| Jobs log `INCOMPLETE` | The run made no successful calls to a `require_data_from` server | Check the connector with `--check`; look for an alert or a tool error in `journalctl -u coach-agent` |
 | Commands copied from a PDF or web page fail oddly | Characters lost or changed in copying (hyphens, quotes) | Type the command, or copy it from this file |
 
 ## 11. Configuration reference
@@ -406,7 +427,12 @@ Then revoke the bot in BotFather (`/deletebot`) and delete the API key in the Cl
 | `mcp_servers` | `{}` | MCP servers by key (`http`, `sse` or `stdio`) |
 | `allowed_tools` | `[]` | Tool allow-list; `mcp__server__*` wildcards allowed |
 | `disallowed_tools` | Claude Code built-ins | Explicit deny list |
+| `health.alert_chat_id` | `telegram.default_chat_id` | Where alerts go |
+| `health.repeat_hours` | 12 | At most one alert per problem in this window |
+| `health.transient_alert_minutes` | 30 | Network blips alert only if they persist this long |
+| `health.required_mcp_servers` | every `mcp_servers` key | Servers that must be `connected` before a job or chat runs |
+| `health.preflight_timeout_seconds`, `preflight_cache_seconds` | 30, 300 | Status-check wait, and how long chat reuses a passing check |
 | `journal.*` | disabled | `enabled`, `spreadsheet_id`, `sheet`, `credentials_file`, `channel`, `context_days`, `context_max_rows`, `log_tools` |
-| `jobs.<name>.*` | | `cron`, `prompt_file`, `enabled`, `model`, `silent_token`, `retry_token`, `retry_minutes`, `max_retries`, `journal_topic` |
+| `jobs.<name>.*` | | `cron`, `prompt_file`, `enabled`, `model`, `silent_token`, `retry_token`, `retry_minutes`, `max_retries`, `journal_topic`, `require_data_from`, `min_seconds` |
 
 Job prompts can use `{{TODAY}}`, `{{WEEKDAY}}` and `{{ATTEMPT_NOTE}}`.

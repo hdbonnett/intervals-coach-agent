@@ -12,6 +12,7 @@ from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .formatting import md_to_tg_html, split_message
+from .health import AgentFailure, classify_exception, redact
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +37,12 @@ async def send_text(bot, chat_id: int, text: str) -> None:
         except BadRequest as e:
             log.warning("HTML send failed (%s); sending plain text", e)
             await bot.send_message(chat_id, chunk, disable_web_page_preview=True)
+
+
+async def send_plain(bot, chat_id: int, text: str) -> None:
+    """Send code-generated text (alerts, fix steps) with no parse mode, so nothing needs escaping."""
+    for chunk in split_message(redact(text)):
+        await bot.send_message(chat_id, chunk, disable_web_page_preview=True)
 
 
 @contextlib.asynccontextmanager
@@ -78,13 +85,28 @@ class TelegramFrontEnd:
     # ------------------------------------------------------------------
     async def run_agent(self, chat_id: int, prompt: str, **kw) -> None:
         agent = self.rt.agent
+        health = self.rt.health
+        problem = None
         async with agent.lock_for(chat_id), typing(self.app.bot, chat_id):
-            try:
-                reply = await agent.ask(prompt, chat_id=chat_id, **kw)
-            except Exception as e:  # noqa: BLE001 - report to the user, keep the bot alive
-                log.exception("Agent call failed")
-                await self.app.bot.send_message(chat_id, f"⚠️ Agent error: {type(e).__name__}: {e}")
-                return
+            if health:
+                problem = await health.preflight("chat", use_cache=True)
+            if problem is None:
+                try:
+                    reply = await agent.ask(prompt, chat_id=chat_id, **kw)
+                except Exception as e:  # noqa: BLE001 - report to the user, keep the bot alive
+                    problem = classify_exception(e, health.fixes if health else agent.fixes, "chat")
+                    if not isinstance(e, AgentFailure) and not problem.transient:
+                        log.exception("Agent call failed")
+                    if health:
+                        await health.report(problem, "chat")
+        if problem is not None:
+            # Fix steps come from code, never from the model. Skip if the alert just went to this chat.
+            if not (health and health.already_told(problem, chat_id)):
+                await send_plain(self.app.bot, chat_id, problem.message())
+            return
+        if health:
+            await health.resolve("anthropic:")
+            await health.resolve("unexpected:")
         if reply.session_id:
             self.rt.store.set_session(chat_id, reply.session_id)
         await send_text(self.app.bot, chat_id, reply.text)
@@ -136,4 +158,12 @@ class TelegramFrontEnd:
         log.warning("Ignored message from non-allow-listed chat %s", update.effective_chat.id if update.effective_chat else "?")
 
     async def on_error(self, update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-        log.error("Telegram handler error", exc_info=ctx.error)
+        health = self.rt.health
+        if health is None:
+            log.error("Telegram handler error", exc_info=ctx.error)
+            return
+        problem = classify_exception(ctx.error, health.fixes, "telegram bot")
+        if problem.key.startswith("unexpected:"):
+            log.error("Telegram handler error", exc_info=ctx.error)
+        # Transient errors (Bad Gateway, timeouts) are logged at WARNING and alert only if they persist.
+        await health.report(problem, "telegram")
