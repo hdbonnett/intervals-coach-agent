@@ -4,6 +4,18 @@ All notable changes to this project are recorded here. The project uses
 [semantic versioning](https://semver.org/); while it is 0.x, minor versions may change
 configuration.
 
+## [0.4.2] - 2026-12-03
+
+### Fixed
+- `install.sh` aborted with "MCP server intervals already exists in user config" before restarting
+  the service. Parsing `claude mcp list` failed when its health check produced no output in time,
+  so the installer tried to register the server again. It now uses `claude mcp get intervals`
+  (exit code for registered, `Status:` line for sign-in), and none of its checks can abort the
+  install.
+- The installer restarts the service unless an essential is missing (API key, bot token, chat id,
+  or the service user unable to run the package). Connector and journal problems are listed as
+  warnings: the running service checks them before every job and alerts in Telegram.
+
 ## [0.4.1] - 2026-12-03
 
 ### Fixed

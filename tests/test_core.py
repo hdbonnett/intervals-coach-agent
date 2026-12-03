@@ -265,3 +265,22 @@ def test_installer_prefers_system_python_and_resolves_symlinks():
     assert body.index("/usr/bin/python3.12") < body.index("command -v python3.12")
     assert 'readlink -f' in body and "world_reachable" in body
     assert 'runuser -u "$SERVICE_USER" -- "$PY"' in text and "umask 022" in text
+
+
+def test_installer_checks_cannot_abort_the_install():
+    """`claude mcp list` parsing failed on a slow health check, then a duplicate `mcp add` aborted
+    install.sh before the service restart (fixed in 0.4.2)."""
+    text = (ROOT / "install.sh").read_text()
+    assert "claude mcp list" not in text
+    add_lines = [line for line in text.splitlines() if "claude mcp add" in line and "warn " not in line]
+    assert add_lines and all(line.lstrip().startswith("elif ") for line in add_lines), add_lines
+
+
+def test_installer_restarts_service_despite_connector_warnings():
+    """Only missing essentials keep the service stopped; connector problems are reported by the
+    running service itself (fixed in 0.4.2)."""
+    text = (ROOT / "install.sh").read_text()
+    step7 = text[text.index("7. Start"):]
+    assert "${#BLOCKERS[@]} -eq 0" in step7 and "WARNINGS[@]} -eq 0" not in step7
+    intervals_checks = text[text.index("claude mcp get intervals >/dev/null"):text.index("7. Start")]
+    assert "block " not in intervals_checks

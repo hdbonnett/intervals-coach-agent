@@ -44,7 +44,9 @@ done
 say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 ok()   { printf '    \033[32mok\033[0m  %s\n' "$*"; }
 warn() { printf '    \033[33m!!\033[0m  %s\n' "$*"; WARNINGS+=("$*"); }
+block() { printf '    \033[31m!!\033[0m  %s\n' "$*"; BLOCKERS+=("$*"); }   # service can't work until fixed
 WARNINGS=()
+BLOCKERS=()
 
 [[ $EUID -eq 0 ]] || { echo "Run as root (for example: sudo ./install.sh)." >&2; exit 1; }
 [[ "$(uname -s)" == "Linux" ]] || { echo "install.sh is for Linux. See docs/INSTALL.md for macOS and Windows." >&2; exit 1; }
@@ -194,10 +196,10 @@ fi
 
 # ------------------------------------------------------------------ 6. Checks
 say "6. Checks"
-if grep -qE '^ANTHROPIC_API_KEY=(sk-ant-\.\.\.)?$' "$ETC/.env"; then warn "Set ANTHROPIC_API_KEY in $ETC/.env"; else ok "Anthropic API key set"; fi
-if grep -qE '^TELEGRAM_BOT_TOKEN=(123456:ABC\.\.\.)?$' "$ETC/.env"; then warn "Set TELEGRAM_BOT_TOKEN in $ETC/.env"; else ok "Telegram bot token set"; fi
+if grep -qE '^ANTHROPIC_API_KEY=(sk-ant-\.\.\.)?$' "$ETC/.env"; then block "Set ANTHROPIC_API_KEY in $ETC/.env"; else ok "Anthropic API key set"; fi
+if grep -qE '^TELEGRAM_BOT_TOKEN=(123456:ABC\.\.\.)?$' "$ETC/.env"; then block "Set TELEGRAM_BOT_TOKEN in $ETC/.env"; else ok "Telegram bot token set"; fi
 if grep -qE '^  allowed_chat_ids: \[(0|123456789)\]' "$ETC/config.yaml"; then
-  warn "Chat id not set: run  /usr/local/bin/coach-as coach-agent , send /whoami to the bot, Ctrl-C, then re-run with --chat-id N"
+  block "Chat id not set: run  /usr/local/bin/coach-as coach-agent , send /whoami to the bot, Ctrl-C, then re-run with --chat-id N"
 else
   ok "Chat id set"
 fi
@@ -210,28 +212,39 @@ fi
 if "$COACH_AS" python -c 'import coach, claude_agent_sdk' 2>/dev/null; then
   ok "The $SERVICE_USER user can run the package"
 else
-  warn "The $SERVICE_USER user cannot run $OPT/venv: check  namei -l $OPT/venv/bin/python  and  ausearch -m AVC -ts recent"
+  block "The $SERVICE_USER user cannot run $OPT/venv: check  namei -l $OPT/venv/bin/python  and  ausearch -m AVC -ts recent"
 fi
-# The Intervals sign-in lives in $STATE, so it survives a package rebuild.
-if ! timeout 60 "$COACH_AS" claude mcp list 2>/dev/null | grep -q '^intervals:'; then
-  "$COACH_AS" claude mcp add --scope user --transport http intervals https://mcp.intervals.icu/mcp >/dev/null
+# The Intervals sign-in lives in $STATE, so it survives a package rebuild. These checks only
+# warn: nothing here may abort the install (the service is restarted in step 7).
+if "$COACH_AS" claude mcp get intervals >/dev/null 2>&1; then
+  ok "Intervals.icu Connector registered"
+elif "$COACH_AS" claude mcp add --scope user --transport http intervals https://mcp.intervals.icu/mcp >/dev/null 2>&1; then
   ok "Registered the Intervals.icu Connector"
-fi
-if timeout 60 "$COACH_AS" claude mcp list 2>/dev/null | grep '^intervals:' | grep -q Connected; then
-  ok "Intervals.icu Connector signed in"
 else
-  warn "Intervals.icu not signed in: run  /usr/local/bin/coach-as claude mcp login --no-browser intervals"
+  warn "Could not register the Intervals.icu Connector: run  $COACH_AS claude mcp add --scope user --transport http intervals https://mcp.intervals.icu/mcp"
 fi
+status=$(timeout 90 "$COACH_AS" claude mcp get intervals 2>/dev/null | sed -n 's/^ *Status: *//p' || true)
+case "$status" in
+  *Connected*) ok "Intervals.icu Connector signed in" ;;
+  "") warn "Could not read the Intervals.icu status in time: check with  $COACH_AS coach-agent --check" ;;
+  *) warn "Intervals.icu: ${status}: run  $COACH_AS claude mcp login --no-browser intervals" ;;
+esac
 
 # ------------------------------------------------------------------ 7. Start
+# Connector and journal problems don't keep the service down: once running, it checks them
+# before every job and alerts you in Telegram with fix steps. Only missing essentials do.
 say "7. Result"
-if [[ ${#WARNINGS[@]} -eq 0 && $HAVE_SYSTEMD -eq 1 ]]; then
+if [[ $HAVE_SYSTEMD -eq 1 && ${#BLOCKERS[@]} -eq 0 ]]; then
   systemctl restart coach-agent
   sleep 3
   if systemctl is-active --quiet coach-agent; then ok "coach-agent is running. Send /jobs to your bot."
   else warn "The service did not start: journalctl -u coach-agent -n 50 --no-pager"; fi
-else
-  echo "    Still to do:"
+elif [[ $HAVE_SYSTEMD -eq 1 ]]; then
+  echo "    The service is stopped until these are fixed:"
+  for w in "${BLOCKERS[@]}"; do echo "      - $w"; done
+  echo "    Then re-run ./install.sh, or: systemctl restart coach-agent"
+fi
+if [[ ${#WARNINGS[@]} -gt 0 ]]; then
+  echo "    Also check:"
   for w in "${WARNINGS[@]}"; do echo "      - $w"; done
-  echo "    Then re-run ./install.sh (it starts the service when nothing is left), or: systemctl restart coach-agent"
 fi
